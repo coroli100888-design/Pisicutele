@@ -1,0 +1,117 @@
+name: Pisicutele
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      ce_construiesc:
+        description: 'Ce vrei să construiești?'
+        type: choice
+        default: apk-test
+        options:
+          - apk-test
+          - aab-google-play
+          - creeaza-cheia-de-semnare
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      WHAT: ${{ github.event.inputs.ce_construiesc || 'apk-test' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ---- o singura data: creeaza cheia cu care semnezi aplicatia pentru Google Play ----
+      - name: Creează cheia de semnare
+        if: env.WHAT == 'creeaza-cheia-de-semnare'
+        run: |
+          if [ "${{ github.event.repository.private }}" != "true" ]; then
+            echo "STOP: depozitul (repository) este PUBLIC. Fa-l PRIVAT (Settings > General > Danger Zone > Change visibility) si ruleaza din nou."
+            exit 1
+          fi
+          P=$(openssl rand -hex 12)
+          keytool -genkeypair -keystore "$RUNNER_TEMP/upload.jks" -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$P" -keypass "$P" -dname "CN=Pisicutele Mele, C=RO"
+          B64=$(base64 -w0 "$RUNNER_TEMP/upload.jks")
+          {
+            echo "## Cheia de semnare a fost creată"
+            echo "Salvează valorile de mai jos ca *Secrets* (Settings > Secrets and variables > Actions > New repository secret) și păstrează o copie într-un loc sigur."
+            echo
+            echo "- **KEYSTORE_PASSWORD**: \`$P\`"
+            echo "- **KEY_PASSWORD**: \`$P\`"
+            echo "- **KEY_ALIAS**: \`upload\`"
+            echo "- **KEYSTORE_BASE64**: (textul lung de mai jos, fără ghilimele)"
+            echo
+            echo '```'
+            echo "$B64"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- pregatirea proiectului (gaseste singur proiectul sau dezarhiveaza zip-ul) ----
+      - name: Pregătește proiectul Android
+        if: env.WHAT != 'creeaza-cheia-de-semnare'
+        id: p
+        run: |
+          f=$(find . -name settings.gradle -not -path './.git/*' | head -1)
+          if [ -z "$f" ]; then
+            z=$(find . -name '*.zip' -not -path './.git/*' | head -1)
+            if [ -n "$z" ]; then
+              echo "Dezarhivez $z"
+              mkdir -p _proj
+              unzip -q -o "$z" -d _proj
+              f=$(find _proj -name settings.gradle | head -1)
+            fi
+          fi
+          if [ -z "$f" ]; then
+            echo "Nu am gasit settings.gradle si nici un zip cu proiectul."
+            ls -aR | head -50
+            exit 1
+          fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.WHAT != 'creeaza-cheia-de-semnare'
+        with:
+          gradle-version: '8.11.1'
+      - name: SDK Android 36
+        if: env.WHAT != 'creeaza-cheia-de-semnare'
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SM" ]; then
+            yes | "$SM" --licenses > /dev/null 2>&1 || true
+            "$SM" "platforms;android-36" "build-tools;35.0.0" > /dev/null || true
+          fi
+
+      # ---- APK pentru test pe telefonul tau ----
+      - name: Construiește APK de test
+        if: env.WHAT == 'apk-test'
+        run: gradle -p "${{ steps.p.outputs.dir }}" assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: env.WHAT == 'apk-test'
+        with:
+          name: PisicuteleMele-APK
+          path: ${{ steps.p.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+
+      # ---- AAB semnat pentru Google Play ----
+      - name: Construiește AAB pentru Google Play
+        if: env.WHAT == 'aab-google-play'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Lipsesc cheile (Secrets). Ruleaza mai intai 'creeaza-cheia-de-semnare' si adauga cele 4 secrete."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          export KEYSTORE_PATH="$RUNNER_TEMP/upload.jks"
+          gradle -p "${{ steps.p.outputs.dir }}" bundleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: env.WHAT == 'aab-google-play'
+        with:
+          name: PisicuteleMele-AAB
+          path: ${{ steps.p.outputs.dir }}/app/build/outputs/bundle/release/app-release.aab
